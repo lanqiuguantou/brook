@@ -202,6 +202,25 @@ impl Store {
         Ok(())
     }
 
+    /// Marks one article read or unread, only if it still belongs to feed
+    /// `feed` subscribed at `feed_url`. Article and feed ids are reused, so a
+    /// stale id alone could hit a newer article. Returns whether it matched.
+    pub fn set_read_matching(
+        &self,
+        id: ArticleId,
+        feed: FeedId,
+        feed_url: &str,
+        read: bool,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE articles SET read_at = CASE WHEN ?4 THEN COALESCE(read_at, ?5) END
+             WHERE id = ?1 AND feed_id = ?2 AND EXISTS (SELECT 1 FROM feeds WHERE id = ?2 AND url = ?3)",
+            params![id.0, feed.0, feed_url, read, to_secs(at)],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Stars or unstars an article.
     pub fn set_starred(&self, id: ArticleId, starred: bool, at: DateTime<Utc>) -> Result<()> {
         self.conn.execute(
@@ -455,6 +474,52 @@ mod tests {
         assert_eq!(article.reader_html.as_deref(), Some("<p>clean</p>"));
         assert_eq!(article.url.as_deref(), Some("https://a.test/1"));
         assert!(matches!(store.article(ArticleId(404)), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn reading_state_by_identity_spares_reused_ids() {
+        let (mut store, old_feed) = store_with_feed();
+        store.upsert_entries(old_feed, &[entry("1", "Old", Some(100))], at(1000)).unwrap();
+        let old = store.articles(&ArticleQuery::new(Scope::All, at(0))).unwrap()[0].id;
+        store.delete_feed(old_feed).unwrap();
+        let new_feed = store
+            .add_feed(&NewFeed { url: "https://b.test/rss".into(), title: "B".into(), ..Default::default() })
+            .unwrap();
+        store.upsert_entries(new_feed, &[entry("1", "New", Some(100))], at(1000)).unwrap();
+        let new = store.articles(&ArticleQuery::new(Scope::All, at(0))).unwrap()[0].id;
+        assert_eq!((new_feed, new), (old_feed, old), "SQLite reuses the freed ids");
+
+        assert!(!store.set_read_matching(old, old_feed, "https://a.test/rss", true, at(5)).unwrap());
+        assert!(!store.article(new).unwrap().summary.read);
+        assert!(store.set_read_matching(new, new_feed, "https://b.test/rss", true, at(5)).unwrap());
+        assert!(store.article(new).unwrap().summary.read);
+        assert!(store.set_read_matching(new, new_feed, "https://b.test/rss", false, at(6)).unwrap());
+        assert!(!store.article(new).unwrap().summary.read);
+    }
+
+    #[test]
+    fn reading_state_by_identity_checks_the_feed_and_touches_one_article() {
+        let (mut store, a) = store_with_feed();
+        let b = store
+            .add_feed(&NewFeed { url: "https://b.test/rss".into(), title: "B".into(), ..Default::default() })
+            .unwrap();
+        store
+            .upsert_entries(a, &[entry("1", "One", Some(100)), entry("2", "Two", Some(200))], at(1000))
+            .unwrap();
+        let list = store.articles(&ArticleQuery::new(Scope::All, at(0))).unwrap();
+        let (two, one) = (list[0].id, list[1].id);
+
+        assert!(!store.set_read_matching(one, b, "https://b.test/rss", true, at(5)).unwrap());
+        assert!(!store.article(one).unwrap().summary.read);
+
+        assert!(store.set_read_matching(one, a, "https://a.test/rss", true, at(5)).unwrap());
+        assert!(!store.article(two).unwrap().summary.read, "the other article stays unread");
+        assert!(store.set_read_matching(one, a, "https://a.test/rss", true, at(9)).unwrap());
+        let read_at: i64 = store
+            .conn
+            .query_row("SELECT read_at FROM articles WHERE id = ?1", [one.0], |r| r.get(0))
+            .unwrap();
+        assert_eq!(read_at, 5, "marking read twice keeps the first time");
     }
 
     #[test]

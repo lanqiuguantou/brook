@@ -146,6 +146,34 @@ impl Store {
         Ok(FeedId(self.conn.last_insert_rowid()))
     }
 
+    /// Subscribes to a feed and reports whether this call created it (`true`)
+    /// or found it already subscribed (`false`). Insert and lookup share one
+    /// write transaction, so the answer holds across connections and processes.
+    pub fn add_feed_once(&self, feed: &NewFeed) -> Result<(FeedId, bool)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let created = tx.execute(
+            "INSERT INTO feeds (url, title, site_url, description, folder_id, position, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                     (SELECT COALESCE(MAX(position), -1) + 1 FROM feeds), ?6)
+             ON CONFLICT (url) DO NOTHING",
+            params![
+                feed.url,
+                feed.title.trim(),
+                feed.site_url,
+                feed.description,
+                feed.folder_id.map(|id| id.0),
+                to_secs(Utc::now()),
+            ],
+        )? == 1;
+        let id = if created {
+            tx.last_insert_rowid()
+        } else {
+            tx.query_row("SELECT id FROM feeds WHERE url = ?1", [&feed.url], |row| row.get(0))?
+        };
+        tx.commit()?;
+        Ok((FeedId(id), created))
+    }
+
     /// Renames a feed.
     pub fn rename_feed(&self, id: FeedId, title: &str) -> Result<()> {
         let changed =
@@ -164,6 +192,13 @@ impl Store {
     pub fn delete_feed(&self, id: FeedId) -> Result<()> {
         self.conn.execute("DELETE FROM feeds WHERE id = ?1", [id.0])?;
         Ok(())
+    }
+
+    /// Unsubscribes only if feed `id` is still subscribed at `url`, deleting
+    /// its articles too. Feed ids are reused, so a stale id alone could hit a
+    /// newer feed. Returns whether a feed was deleted.
+    pub fn delete_feed_matching(&self, id: FeedId, url: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM feeds WHERE id = ?1 AND url = ?2", params![id.0, url])? > 0)
     }
 
     /// The validators to send with the next fetch.
@@ -261,6 +296,41 @@ mod tests {
         store.delete_feed(id).unwrap();
         assert!(matches!(store.feed(id), Err(Error::NotFound(_))));
         assert_eq!(store.feed_by_url("https://a.test/rss").unwrap(), None);
+    }
+
+    #[test]
+    fn deleting_by_id_and_url_spares_a_feed_that_reused_the_id() {
+        let store = Store::open_in_memory().unwrap();
+        let old = store.add_feed(&new_feed("https://a.test/rss")).unwrap();
+        store.delete_feed(old).unwrap();
+        let new = store.add_feed(&new_feed("https://b.test/rss")).unwrap();
+        assert_eq!(new, old, "SQLite reuses the freed id");
+
+        assert!(!store.delete_feed_matching(old, "https://a.test/rss").unwrap());
+        assert_eq!(store.feed(new).unwrap().url, "https://b.test/rss");
+        assert!(store.delete_feed_matching(new, "https://b.test/rss").unwrap());
+        assert!(store.feeds().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_by_id_and_url_needs_both_from_the_same_feed() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.add_feed(&new_feed("https://a.test/rss")).unwrap();
+        store.add_feed(&new_feed("https://b.test/rss")).unwrap();
+        assert!(!store.delete_feed_matching(a, "https://b.test/rss").unwrap());
+        assert_eq!(store.feeds().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn adding_once_reports_who_created_the_feed_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brook.db");
+        let (first, second) = (Store::open(&path).unwrap(), Store::open(&path).unwrap());
+        let (id, created) = first.add_feed_once(&new_feed("https://a.test/rss")).unwrap();
+        assert!(created);
+        assert_eq!(second.add_feed_once(&new_feed("https://a.test/rss")).unwrap(), (id, false));
+        assert_eq!(first.feeds().unwrap().len(), 1);
+        assert_eq!(second.feed(id).unwrap().title, "https://a.test/rss");
     }
 
     #[test]
